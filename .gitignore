@@ -1,1 +1,30 @@
+# Secrets and local env
 .env
+.env.*
+!.env.example
+
+# Terraform state and local plan files
+*.tfstate
+*.tfstate.*
+*.tfstate*
+.terraform/
+tfplan
+*.tfplan
+*.tfvars
+!*.tfvars.example
+
+# Private keys
+*.pem
+*.key
+id_*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local database dumps and backup logs
+*.sql
+backup.log

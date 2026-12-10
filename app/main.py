@@ -1,80 +1,239 @@
+import logging
 import os
 import sys
-import logging
+import time
 import uuid
-from datetime import datetime
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException, status
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timezone
+from typing import Iterator, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import DateTime, Float, String, create_engine, select, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
-# IMPORT DOTENV TO READ THE .env FILE
-from dotenv import load_dotenv
-
-# 1. Load the hidden .env file into the environment
+# Load a local .env when one is present. Compose injects the same variables
+# in the container, and load_dotenv does not override those.
 load_dotenv()
 
-# 2. CloudWatch-friendly structured logging
 logging.basicConfig(
     stream=sys.stdout,
     level=logging.INFO,
-    format='{"timestamp": "%(asctime)s", "level": "%(levelname)s", "message": "%(message)s"}'
+    format='{"timestamp": "%(asctime)s", "level": "%(levelname)s", "message": "%(message)s"}',
 )
 logger = logging.getLogger("finpulze-engine")
 
-# 3. STRICT SECRET PULLING (NO HARDCODING ALLOWED)
 DATABASE_URL = os.getenv("DATABASE_URL")
 PAYMENT_GATEWAY_SECRET = os.getenv("PAYMENT_GATEWAY_SECRET")
 
-# If the .env file is missing or empty, kill the app instantly!
 if not DATABASE_URL or not PAYMENT_GATEWAY_SECRET:
     logger.error("CRITICAL FATAL ERROR: Missing environment variables.")
-    logger.error("You MUST create a .env file with DATABASE_URL and PAYMENT_GATEWAY_SECRET to run this application securely.")
+    logger.error(
+        "You MUST create a .env file with DATABASE_URL and PAYMENT_GATEWAY_SECRET to run this application securely."
+    )
     sys.exit(1)
 
-app = FastAPI(title="FinPulze Global Payments", version="1.2.0")
 
-# 4. In-memory storage & 13 Global Exchange Rates (Base NGN)
+def _normalize_database_url(url: str) -> str:
+    """Use the psycopg v3 driver for plain postgres URLs."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class UserAccount(Base):
+    __tablename__ = "users"
+
+    email: Mapped[str] = mapped_column(String(255), primary_key=True)
+    full_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Coursework demo only: the original app stored the password as given.
+    # Responses never include this column.
+    password: Mapped[str] = mapped_column(String(255), nullable=False)
+    account_number: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    balance: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+
+
+class LedgerEntry(Base):
+    __tablename__ = "transactions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    description: Mapped[str] = mapped_column(String(255), nullable=False)
+    amount: Mapped[float] = mapped_column(Float, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False)
+    counterparty: Mapped[str] = mapped_column(String(255), nullable=False)
+    timestamp: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+engine = create_engine(
+    _normalize_database_url(DATABASE_URL),
+    pool_pre_ping=True,
+    connect_args={"connect_timeout": 5},
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+SEED_EMAIL = "seed@finpulze.local"
+
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    session = SessionLocal()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def _public_user(user: UserAccount) -> dict:
+    return {
+        "full_name": user.full_name,
+        "email": user.email,
+        "account_number": user.account_number,
+        "balance": user.balance,
+        "currency": user.currency,
+    }
+
+
+def _public_tx(tx: LedgerEntry) -> dict:
+    return {
+        "id": tx.id,
+        "owner": tx.owner,
+        "type": tx.type,
+        "description": tx.description,
+        "amount": tx.amount,
+        "currency": tx.currency,
+        "symbol": tx.symbol,
+        "counterparty": tx.counterparty,
+        "timestamp": tx.timestamp,
+        "status": tx.status,
+    }
+
+
+def seed_wallet(session: Session) -> None:
+    """Insert one account and one ledger row so a pg_dump contains real data."""
+    if session.get(UserAccount, SEED_EMAIL) is not None:
+        return
+    session.add(
+        UserAccount(
+            email=SEED_EMAIL,
+            full_name="Seeded Wallet",
+            password="seed-demo-not-a-secret",
+            account_number="0100000001",
+            balance=100.0,
+            currency="USD",
+        )
+    )
+    session.add(
+        LedgerEntry(
+            id="tx_seed00000001",
+            owner=SEED_EMAIL,
+            type="credit",
+            description="Seed opening balance",
+            amount=100.0,
+            currency="USD",
+            symbol="$",
+            counterparty="FinPulze Seed",
+            timestamp=datetime.now().strftime("%d %b, %I:%M %p"),
+            status="SUCCESSFUL",
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+
+
+def init_db() -> None:
+    last_error: Optional[BaseException] = None
+    for attempt in range(1, 16):
+        try:
+            Base.metadata.create_all(bind=engine)
+            with session_scope() as session:
+                seed_wallet(session)
+            logger.info("Postgres wallet schema is ready")
+            return
+        except Exception as exc:
+            last_error = exc
+            logger.info("Waiting for Postgres (attempt %s/15): %s", attempt, type(exc).__name__)
+            time.sleep(2)
+    logger.error("Could not initialize the wallet database")
+    raise RuntimeError(
+        f"Could not initialize the wallet database: {type(last_error).__name__}"
+    ) from None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="FinPulze Global Payments", version="1.2.0", lifespan=lifespan)
+
 EXCHANGE_RATES = {
-    "NGN": 1.0,       # Nigerian Naira
-    "USD": 1500.0,    # US Dollar
-    "EUR": 1600.0,    # Euro
-    "GBP": 1900.0,    # British Pound
-    "GHS": 115.0,     # Ghanaian Cedi
-    "CAD": 1100.0,    # Canadian Dollar
-    "AUD": 980.0,     # Australian Dollar
-    "ZAR": 80.0,      # South African Rand
-    "KRW": 1.1,       # South Korean Won
-    "CNY": 200.0,     # Chinese Yuan
-    "JPY": 10.0,      # Japanese Yen
-    "KES": 11.0,      # Kenyan Shilling
-    "INR": 18.0       # Indian Rupee
-} 
-
-CURRENCY_SYMBOLS = {
-    "NGN": "₦", "USD": "$", "EUR": "€", "GBP": "£", "GHS": "GH₵",
-    "CAD": "C$", "AUD": "A$", "ZAR": "R", "KRW": "₩", "CNY": "¥",
-    "JPY": "¥", "KES": "KSh", "INR": "₹"
+    "NGN": 1.0,
+    "USD": 1500.0,
+    "EUR": 1600.0,
+    "GBP": 1900.0,
+    "GHS": 115.0,
+    "CAD": 1100.0,
+    "AUD": 980.0,
+    "ZAR": 80.0,
+    "KRW": 1.1,
+    "CNY": 200.0,
+    "JPY": 10.0,
+    "KES": 11.0,
+    "INR": 18.0,
 }
 
-USERS_DB = {}
-TRANSACTIONS_DB = []
+CURRENCY_SYMBOLS = {
+    "NGN": "₦",
+    "USD": "$",
+    "EUR": "€",
+    "GBP": "£",
+    "GHS": "GH₵",
+    "CAD": "C$",
+    "AUD": "A$",
+    "ZAR": "R",
+    "KRW": "₩",
+    "CNY": "¥",
+    "JPY": "¥",
+    "KES": "KSh",
+    "INR": "₹",
+}
 
-# --- STRICT PYDANTIC SCHEMAS ---
+
 class AuthRequest(BaseModel):
     email: str
     password: str
     full_name: Optional[str] = "Demo User"
     currency: Optional[str] = "USD"
 
+
 class ProfileUpdateRequest(BaseModel):
     email: str
     full_name: str
     currency: str
 
+
 class FundWalletRequest(BaseModel):
     email: str
     amount: float = Field(..., gt=0, description="Amount must be a valid number")
+
 
 class TransferRequest(BaseModel):
     sender_email: str
@@ -83,116 +242,145 @@ class TransferRequest(BaseModel):
     amount: float = Field(..., gt=0)
     narration: Optional[str] = "FinPulze Transfer"
 
-# --- API ENDPOINTS ---
+
+def _now_label() -> str:
+    return datetime.now().strftime("%d %b, %I:%M %p")
+
+
 @app.get("/health")
 def health_check():
-    return {"status": "healthy", "service": "finpulze-engine", "secrets_injected": PAYMENT_GATEWAY_SECRET != "dummy_secret_key"}
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+    return {
+        "status": "healthy",
+        "service": "finpulze-engine",
+        "database": "ok",
+        "secrets_injected": PAYMENT_GATEWAY_SECRET != "dummy_secret_key",
+    }
+
 
 @app.post("/api/v1/auth/signup")
 def signup(payload: AuthRequest):
-    if payload.email in USERS_DB:
-        raise HTTPException(status_code=400, detail="Account already exists. Please sign in.")
-    
-    account_no = f"01{uuid.uuid4().int % 100000000:08d}"
-    # Standardize welcome bonus to $100 equivalent
-    welcome_bonus_ngn = 150000.0
-    starting_balance = welcome_bonus_ngn / EXCHANGE_RATES.get(payload.currency, 1.0)
+    with session_scope() as session:
+        if session.get(UserAccount, payload.email) is not None:
+            raise HTTPException(status_code=400, detail="Account already exists. Please sign in.")
+        currency = payload.currency or "USD"
+        welcome_bonus_ngn = 150000.0
+        starting_balance = welcome_bonus_ngn / EXCHANGE_RATES.get(currency, 1.0)
+        user = UserAccount(
+            full_name=payload.full_name or "Demo User",
+            email=payload.email,
+            password=payload.password,
+            account_number=f"01{uuid.uuid4().int % 100000000:08d}",
+            balance=starting_balance,
+            currency=currency,
+        )
+        session.add(user)
+        session.flush()
+        logger.info("New international account created: %s | Currency: %s", payload.email, currency)
+        return _public_user(user)
 
-    new_user = {
-        "full_name": payload.full_name,
-        "email": payload.email,
-        "password": payload.password,
-        "account_number": account_no,
-        "balance": starting_balance,  
-        "currency": payload.currency
-    }
-    USERS_DB[payload.email] = new_user
-    logger.info(f"New international account created: {payload.email} | Currency: {payload.currency}")
-    return new_user
 
 @app.post("/api/v1/auth/login")
 def login(payload: AuthRequest):
-    user = USERS_DB.get(payload.email)
-    if not user or user["password"] != payload.password:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    return user
+    with session_scope() as session:
+        user = session.get(UserAccount, payload.email)
+        if user is None or user.password != payload.password:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+        return _public_user(user)
+
 
 @app.put("/api/v1/profile")
 def update_profile(payload: ProfileUpdateRequest):
-    user = USERS_DB.get(payload.email)
-    if not user:
-        raise HTTPException(status_code=404, detail="Account not found")
-    
-    old_curr = user["currency"]
-    new_curr = payload.currency
-    if old_curr != new_curr and new_curr in EXCHANGE_RATES:
-        base_ngn_balance = user["balance"] * EXCHANGE_RATES[old_curr]
-        user["balance"] = base_ngn_balance / EXCHANGE_RATES[new_curr]
-        user["currency"] = new_curr
+    with session_scope() as session:
+        user = session.get(UserAccount, payload.email)
+        if user is None:
+            raise HTTPException(status_code=404, detail="Account not found")
+        old_curr = user.currency
+        new_curr = payload.currency
+        if old_curr != new_curr and new_curr in EXCHANGE_RATES and old_curr in EXCHANGE_RATES:
+            user.balance = (user.balance * EXCHANGE_RATES[old_curr]) / EXCHANGE_RATES[new_curr]
+            user.currency = new_curr
+        user.full_name = payload.full_name
+        logger.info("Profile updated for %s to currency %s", payload.email, new_curr)
+        return _public_user(user)
 
-    user["full_name"] = payload.full_name
-    logger.info(f"Profile updated for {payload.email} to currency {new_curr}")
-    return user
 
 @app.get("/api/v1/wallet")
 def get_wallet(email: str):
-    user = USERS_DB.get(email)
-    if not user:
-        raise HTTPException(status_code=404, detail="User account not found")
-    return {"user": user, "symbol": CURRENCY_SYMBOLS.get(user["currency"], "")}
+    with session_scope() as session:
+        user = session.get(UserAccount, email)
+        if user is None:
+            raise HTTPException(status_code=404, detail="User account not found")
+        return {"user": _public_user(user), "symbol": CURRENCY_SYMBOLS.get(user.currency, "")}
+
 
 @app.get("/api/v1/transactions")
 def get_transactions(email: str):
-    return [tx for tx in TRANSACTIONS_DB if tx["owner"] == email]
+    with session_scope() as session:
+        rows = session.scalars(
+            select(LedgerEntry)
+            .where(LedgerEntry.owner == email)
+            .order_by(LedgerEntry.created_at.desc())
+        ).all()
+        return [_public_tx(tx) for tx in rows]
+
 
 @app.post("/api/v1/wallet/fund")
 def fund_wallet(payload: FundWalletRequest):
-    user = USERS_DB.get(payload.email)
-    if not user:
-        raise HTTPException(status_code=404, detail="Account not found")
-    
-    user["balance"] += payload.amount
-    tx_id = f"tx_{uuid.uuid4().hex[:12]}"
-    record = {
-        "id": tx_id,
-        "owner": payload.email,
-        "type": "credit",
-        "description": "Card Deposit",
-        "amount": payload.amount,
-        "currency": user["currency"],
-        "symbol": CURRENCY_SYMBOLS.get(user["currency"], ""),
-        "counterparty": "Payment Gateway",
-        "timestamp": datetime.now().strftime("%d %b, %I:%M %p"),
-        "status": "SUCCESSFUL"
-    }
-    TRANSACTIONS_DB.insert(0, record)
-    return {"message": "Wallet funded", "new_balance": user["balance"], "transaction": record}
+    with session_scope() as session:
+        user = session.get(UserAccount, payload.email)
+        if user is None:
+            raise HTTPException(status_code=404, detail="Account not found")
+        user.balance += payload.amount
+        record = LedgerEntry(
+            id=f"tx_{uuid.uuid4().hex[:12]}",
+            owner=payload.email,
+            type="credit",
+            description="Card Deposit",
+            amount=payload.amount,
+            currency=user.currency,
+            symbol=CURRENCY_SYMBOLS.get(user.currency, ""),
+            counterparty="Payment Gateway",
+            timestamp=_now_label(),
+            status="SUCCESSFUL",
+            created_at=datetime.now(timezone.utc),
+        )
+        session.add(record)
+        session.flush()
+        return {
+            "message": "Wallet funded",
+            "new_balance": user.balance,
+            "transaction": _public_tx(record),
+        }
+
 
 @app.post("/api/v1/wallet/transfer")
 def transfer_funds(payload: TransferRequest):
-    sender = USERS_DB.get(payload.sender_email)
-    if not sender:
-        raise HTTPException(status_code=404, detail="Sender not found")
-    
-    if sender["balance"] < payload.amount:
-        raise HTTPException(status_code=400, detail="Insufficient wallet balance")
-    
-    sender["balance"] -= payload.amount
-    tx_id = f"tx_{uuid.uuid4().hex[:12]}"
-    record = {
-        "id": tx_id,
-        "owner": payload.sender_email,
-        "type": "debit",
-        "description": payload.narration,
-        "amount": payload.amount,
-        "currency": sender["currency"],
-        "symbol": CURRENCY_SYMBOLS.get(sender["currency"], ""),
-        "counterparty": f"{payload.recipient_account} ({payload.recipient_bank})",
-        "timestamp": datetime.now().strftime("%d %b, %I:%M %p"),
-        "status": "SUCCESSFUL"
-    }
-    TRANSACTIONS_DB.insert(0, record)
-    return {"message": "Transfer successful", "new_balance": sender["balance"]}
+    with session_scope() as session:
+        sender = session.get(UserAccount, payload.sender_email)
+        if sender is None:
+            raise HTTPException(status_code=404, detail="Sender not found")
+        if sender.balance < payload.amount:
+            raise HTTPException(status_code=400, detail="Insufficient wallet balance")
+        sender.balance -= payload.amount
+        session.add(
+            LedgerEntry(
+                id=f"tx_{uuid.uuid4().hex[:12]}",
+                owner=payload.sender_email,
+                type="debit",
+                description=payload.narration or "FinPulze Transfer",
+                amount=payload.amount,
+                currency=sender.currency,
+                symbol=CURRENCY_SYMBOLS.get(sender.currency, ""),
+                counterparty=f"{payload.recipient_account} ({payload.recipient_bank})",
+                timestamp=_now_label(),
+                status="SUCCESSFUL",
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        return {"message": "Transfer successful", "new_balance": sender.balance}
+
 
 # --- FULL STACK UI WITH DARK/LIGHT THEME ---
 @app.get("/", response_class=HTMLResponse)
