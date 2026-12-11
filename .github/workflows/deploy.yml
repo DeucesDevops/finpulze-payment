@@ -1,0 +1,118 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# OIDC needs id-token. Checkout needs contents. Nothing else.
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: finpulze-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials (OIDC)
+        # aws-actions/configure-aws-credentials v6.3.2
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Build image for vulnerability scan
+        run: docker build -t finpulze-api:scan .
+
+      - name: Trivy scan (fail on CRITICAL)
+        # aquasecurity/trivy-action v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          scan-type: image
+          image-ref: finpulze-api:scan
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false
+          format: table
+
+      - name: Allow this runner to SSH
+        id: ssh-ingress
+        run: |
+          set -euo pipefail
+          RUNNER_IP="$(curl -fsSL https://checkip.amazonaws.com | tr -d '[:space:]')"
+          if [[ ! "$RUNNER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to change the security group; runner address was not an IPv4 address" >&2
+            exit 1
+          fi
+          echo "runner_ip=${RUNNER_IP}" >> "$GITHUB_OUTPUT"
+          set +e
+          err="$(aws ec2 authorize-security-group-ingress \
+            --group-id "${{ secrets.AWS_SECURITY_GROUP_ID }}" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "${RUNNER_IP}/32" 2>&1)"
+          code=$?
+          set -e
+          if [[ "$code" -ne 0 ]]; then
+            echo "$err"
+            echo "$err" | grep -q 'InvalidPermission.Duplicate' || exit "$code"
+          fi
+
+      - name: Copy release files (never .env)
+        # appleboy/scp-action v1.0.0
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: 22
+          command_timeout: 10m
+          source: "Dockerfile,docker-compose.yml,requirements.txt,.dockerignore,app,nginx,scripts"
+          target: /opt/finpulze
+          overwrite: true
+          rm: false
+
+      - name: Deploy containers
+        # appleboy/ssh-action v1.2.5
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: 22
+          command_timeout: 20m
+          script: |
+            set -euo pipefail
+            cd /opt/finpulze
+            test -f .env
+            chmod 600 .env
+            chmod +x scripts/backup.sh
+            docker compose up -d --build
+
+      - name: Remove this runner from SSH
+        if: always() && steps.ssh-ingress.outputs.runner_ip != ''
+        run: |
+          set -euo pipefail
+          set +e
+          err="$(aws ec2 revoke-security-group-ingress \
+            --group-id "${{ secrets.AWS_SECURITY_GROUP_ID }}" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "${{ steps.ssh-ingress.outputs.runner_ip }}/32" 2>&1)"
+          code=$?
+          set -e
+          if [[ "$code" -ne 0 ]]; then
+            echo "$err"
+            echo "$err" | grep -q 'InvalidPermission.NotFound' || exit "$code"
+          fi
