@@ -1,0 +1,5 @@
+my_ip              = "203.0.113.10/32"
+ssh_public_key     = "ssh-ed25519 AAAA_PASTE_PUBLIC_KEY_NOT_A_PRIVATE_KEY finpulze"
+backup_bucket_name = "finpulze-backups-change-me"
+key_name           = "finpulze-key"
+instance_type      = "t3.micro"
