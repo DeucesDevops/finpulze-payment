@@ -1,0 +1,9 @@
+# Names only. Copy this file to .env on the server and fill the values there.
+# Never commit .env. Never put AWS access keys in this file.
+DATABASE_URL=
+PAYMENT_GATEWAY_SECRET=
+POSTGRES_USER=
+POSTGRES_PASSWORD=
+POSTGRES_DB=
+S3_BUCKET=
+AWS_DEFAULT_REGION=

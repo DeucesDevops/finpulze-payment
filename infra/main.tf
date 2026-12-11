@@ -13,8 +13,8 @@ data "aws_ami" "ubuntu_2404" {
   }
 
   filter {
-    name   = "architecture"
-    values = ["amd64"]
+  name   = "architecture"
+  values = ["x86_64"]
   }
 }
 
